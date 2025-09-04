@@ -1,0 +1,164 @@
+#!/bin/bash
+#
+# git-sync-gitlab.sh: A script to sync a directory with a private repository
+# on GitLab.
+#
+
+set -o pipefail
+
+# --- Helper Functions ---
+
+# Function to print usage instructions.
+_usage() {
+    cat <<EOF
+Usage: $(basename "$0") [directory_path]
+
+Syncs a directory with a new or existing private repository on GitLab.
+
+If no 'directory_path' is provided, the script operates on the current directory.
+
+Requires 'git' and 'glab' (GitLab CLI) to be installed
+and authenticated.
+- To authenticate GitLab CLI, run: glab auth login
+EOF
+}
+
+# Function to check if a command exists on the system.
+_command_exists() {
+    command -v "$1" &> /dev/null
+}
+
+
+# --- Main Sync Function ---
+
+# Syncs the specified directory with a remote repository on GitLab.
+sync_directory_gitlab() {
+    local target_dir="$1"
+
+    # 1. Validate the target directory.
+    if [[ ! -d "$target_dir" ]]; then
+        echo "Error: Directory '${target_dir}' not found."
+        _usage
+        return 1
+    fi
+
+    # 2. Check for all dependencies: git and glab.
+    for cmd in git glab; do
+        if ! _command_exists "$cmd"; then
+            echo "Error: Required command '${cmd}' is not installed. Please install it to continue."
+            return 1
+        fi
+    done
+
+    # 3. Check for authentication status on GitLab.
+    if ! glab auth status &> /dev/null; then
+        echo "Error: You are not logged into GitLab. Please run 'glab auth login'."
+        return 1
+    fi
+
+    # 4. Change into the target directory to perform git operations.
+    if ! cd "${target_dir}"; then
+        echo "Error: Could not change to directory '${target_dir}'!"
+        return 1
+    fi
+    echo "Syncing directory: $(pwd)"
+
+    # 5. Handle first-time setup vs. regular sync.
+    if [[ ! -d ".git" ]]; then
+        # --- First-Time Setup ---
+        echo "This directory is not a git repository. Starting first-time setup..."
+        git init -b main
+        git add .
+        git commit -m "Initial commit"
+        
+        local default_repo_name
+        default_repo_name=$(basename "$(pwd)")
+
+        # --- GitLab Setup ---
+        local gl_repo_name
+        read -rp "Enter a name for your new private GitLab repository (default: ${default_repo_name}): " gl_repo_name
+        gl_repo_name=${gl_repo_name:-$default_repo_name}
+        echo "Creating private GitLab repository '${gl_repo_name}'..."
+        # Create GitLab repo. It will be empty.
+        glab repo create "$gl_repo_name" --private || { echo "Error creating GitLab repo."; return 1; }
+        
+        # Get the URL for the new GitLab repo to add it as a remote.
+        local gitlab_url
+        gitlab_url=$(glab repo view "$gl_repo_name" --json "sshUrlToRepo" --jq ".sshUrlToRepo")
+        if [[ -z "$gitlab_url" ]]; then
+            echo "Error: Could not get GitLab repository URL. Please check 'glab' setup."
+            return 1
+        fi
+        
+        # Add the GitLab repo as the 'origin' remote and push the initial commit.
+        git remote add origin "$gitlab_url" || { echo "Error adding GitLab remote."; return 1; }
+        echo "Pushing initial commit to GitLab..."
+        git push -u origin main || { echo "Error pushing to GitLab remote."; return 1; }
+
+    else
+        # --- Regular Sync ---
+        echo "Syncing with GitLab remote..."
+        
+        local gitlab_remote_name=""
+
+        # Try to detect an existing remote name based on the URL.
+        for remote in $(git remote); do
+            local remote_url
+            remote_url=$(git remote get-url "$remote" 2>/dev/null)
+            if echo "$remote_url" | grep -q "gitlab.com"; then
+                gitlab_remote_name="$remote"
+                break # Found it, no need to keep looking.
+            fi
+        done
+
+        # Fallback to 'origin' if no specific GitLab remote was found.
+        if [[ -z "$gitlab_remote_name" ]] && git remote | grep -q "^origin$"; then
+            echo "No remote URL matching gitlab.com found. Defaulting to 'origin'."
+            gitlab_remote_name="origin"
+        fi
+
+        if [[ -z "$gitlab_remote_name" ]]; then
+            echo "Error: Could not find a remote pointing to GitLab. Please add one manually."
+            return 1
+        fi
+
+        # Pull the latest changes from the remote. A fail here requires manual intervention.
+        echo "Pulling from GitLab (${gitlab_remote_name} main branch)..."
+        git pull "$gitlab_remote_name" main --ff-only || { echo "Error: Failed to pull from GitLab. Please resolve conflicts manually before re-running."; return 1; }
+        
+        # Add all local changes.
+        git add .
+        
+        # Commit only if there are actual changes.
+        if ! git diff-index --quiet HEAD; then
+            git commit -m "Sync: $(date +"%Y-%m-%d %H:%M:%S")"
+        else
+            echo "No local changes to commit."
+        fi
+        
+        # Push changes to the remote.
+        echo "Pushing to GitLab (${gitlab_remote_name} main branch)..."
+        git push "$gitlab_remote_name" main || { echo "Error: Failed to push to GitLab."; return 1; }
+    fi
+
+    echo "✅ Sync with GitLab complete."
+}
+
+# --- Script Execution ---
+
+main() {
+    # Handle help flags.
+    if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+        _usage
+        exit 0
+    fi
+
+    # Determine the target directory. Default to the current directory "."
+    local target_directory="${1:-.}"
+
+    # Run the main sync function.
+    sync_directory_gitlab "$target_directory"
+}
+
+# Run the main function with all provided script arguments.
+main "$@"
