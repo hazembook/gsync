@@ -6,6 +6,7 @@
 set -o pipefail
 
 # --- Configuration ---
+# Default behavior (Full Sync)
 DO_COMMIT=true
 DO_PULL=true
 DO_PUSH=true
@@ -17,19 +18,15 @@ _usage() {
 Usage: $(basename "$0") [options] [directory_path]
 
 Modes:
-  (default)          Performs a full sync: Commit -> Pull (Rebase) -> Push
-  -c, --commit-only  Only commit local changes (skips pull and push)
-  -p, --push-only    Only push to remote (skips commit and pull). 
-                     *Useful for triggering Force Push checks.*
-  -u, --update-only  Only pull/update from remote (skips commit and push)
+  (default)          Full Sync: Commit -> Pull (Rebase) -> Push
+  -c,  --commit-only Only commit local changes.
+  -p,  --push-only   Only push to remote.
+  -u,  --update-only Only pull/update from remote.
+  -cp, --commit-push Commit and Push (SKIP PULL). 
+                     *If remote has changes, this triggers the Force Push prompt.*
 
 Arguments:
   directory_path     Optional. Defaults to current directory.
-
-Examples:
-  $(basename "$0") -c              # Just save work
-  $(basename "$0") -p              # Try to push (will ask to force if diverged)
-  $(basename "$0") /path/to/repo   # Sync a specific folder
 EOF
 }
 
@@ -121,6 +118,10 @@ main() {
                 ;;
             -u|--update-only)
                 DO_COMMIT=false; DO_PULL=true; DO_PUSH=false
+                shift
+                ;;
+            -cp|--commit-push)
+                DO_COMMIT=true; DO_PULL=false; DO_PUSH=true
                 shift
                 ;;
             -*)
