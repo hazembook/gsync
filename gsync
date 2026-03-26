@@ -36,20 +36,20 @@ _get_current_branch() {
 }
 
 _check_ssh_keys() {
-    local github_ok=false
-    local gitlab_ok=false
+    local has_gh=false
+    local has_glab=false
     
-    if ssh -T git@github.com -o ConnectTimeout=5 -o StrictHostKeyChecking=no 2>&1 | grep -q "successfully authenticated"; then
-        github_ok=true
+    if command -v gh >/dev/null 2>&1; then
+        has_gh=true
+    fi
+    if command -v glab >/dev/null 2>&1; then
+        has_glab=true
     fi
     
-    if ssh -T git@gitlab.com -o ConnectTimeout=5 -o StrictHostKeyChecking=no 2>&1 | grep -q "successfully authenticated"; then
-        gitlab_ok=true
-    fi
-    
-    if [[ "$github_ok" == "false" && "$gitlab_ok" == "false" ]]; then
-        echo "Warning: No SSH key configured for GitHub or GitLab."
-        echo "   Configure your SSH key to enable push/pull operations."
+    if [[ "$has_gh" == "false" && "$has_glab" == "false" ]]; then
+        echo "Warning: No CLI tools (gh, glab) detected."
+        echo "   Make sure you have SSH keys configured for your git provider."
+        echo "   Test: ssh -T git@github.com"
     fi
 }
 
@@ -344,9 +344,9 @@ main() {
     if [[ ! -d "$target_dir" ]]; then echo "Error: Directory '$target_dir' not found."; exit 1; fi
     command -v git >/dev/null || { echo "Error: git missing."; exit 1; }
     
-    # Check for at least one auth method (SSH keys or CLI)
+    # Check if CLI tools available, warn if neither CLI nor glab present
     if ! command -v gh >/dev/null 2>&1 && ! command -v glab >/dev/null 2>&1; then
-        _check_ssh_keys
+        echo "Note: No CLI tools (gh, glab) detected. Make sure you have SSH keys configured."
     fi
 
     # 3. Enter Directory & Find Root

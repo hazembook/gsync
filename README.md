@@ -12,12 +12,14 @@ The main reason for creating this was issues with the git plugin on Obsidian for
 
 - Provider-agnostic: works with GitHub, GitLab, Bitbucket, or any git remote
 - Multiple sync modes: commit-only, push-only, update-only, commit-push
-- Push to all remotes
+- Push to all remotes simultaneously
 - Arabic/UTF-8 filename support
 - Force-with-lease for safe force pushing
 - Auto-detect current branch
 - Smart untracked file collision handling
 - Optional repo creation via `gh` (GitHub) or `glab` (GitLab)
+- Create remotes on both GitHub and GitLab simultaneously
+- Choose which remote to use as primary (origin)
 
 ## Usage
 
@@ -42,6 +44,9 @@ The main reason for creating this was issues with the git plugin on Obsidian for
 
 # Specify remote for pull
 ./gsync -r origin
+
+# Create remotes on available providers (GitHub/GitLab)
+./gsync -C
 ```
 
 ## Requirements
@@ -51,7 +56,7 @@ The main reason for creating this was issues with the git plugin on Obsidian for
   - Test GitHub: `ssh -T git@github.com`
   - Test GitLab: `ssh -T git@gitlab.com`
 
-### Optional (for new repo setup)
+### Optional (for remote creation)
 
 - `gh` (GitHub CLI) - for creating GitHub repositories
 - `glab` (GitLab CLI) - for creating GitLab repositories
@@ -60,4 +65,4 @@ If neither `gh` nor `glab` is available, you must add a remote manually before r
 
 ## License
 
-See [LICENSE](LICENSE) file.
+This project is licensed under the [Waqf 2.0](LICENSE) license.
