@@ -45,6 +45,9 @@ The main reason for creating this was issues with the git plugin on Obsidian for
 # Specify remote for pull
 ./gsync -r origin
 
+# Force push to all remotes (uses --force-with-lease)
+./gsync -f
+
 # Create remotes on available providers (GitHub/GitLab)
 ./gsync -C
 ```

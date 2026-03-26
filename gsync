@@ -9,6 +9,7 @@ DO_COMMIT=true
 DO_PULL=true
 DO_PUSH=true
 CREATE_REMOTES=false
+FORCE_PUSH=false
 
 _usage() {
     cat <<EOF
@@ -24,6 +25,7 @@ Modes:
 Options:
   -r,  --remote      Remote to use for pull (default: origin or first remote)
   -C,  --create-remotes Create remotes for available providers (GitHub, GitLab)
+  -f,  --force       Force push to all remotes (with --force-with-lease)
   -h,  --help        Show this help message
 
 Arguments:
@@ -299,23 +301,32 @@ step_push() {
     for remote in $(git remote); do
         echo "👉 Pushing to '$remote' / '$branch'..."
 
-        if git push "$remote" "$branch"; then
+        if git push "$remote" "$branch" 2>/dev/null; then
             echo "   ✅ Success."
         else
-            echo ""
-            echo "   ⚠️  Push to '$remote' failed."
-            echo "      Remote may have diverged."
-            
-            read -rp "      Do you want to FORCE PUSH to '$remote'? [y/N]: " force_choice
-            if [[ "$force_choice" =~ ^[Yy]$ ]]; then
-                echo "      🔥 Force pushing to '$remote'..."
+            if [[ "$FORCE_PUSH" == "true" ]]; then
+                echo "   🔥 Force pushing to '$remote' (--force-with-lease)..."
                 if git push --force-with-lease "$remote" "$branch"; then
-                    echo "      ✅ Force push complete."
+                    echo "   ✅ Force push complete."
                 else
-                    echo "      ❌ Force push failed (Remote has newer work)."
+                    echo "   ❌ Force push failed (Remote has newer work)."
                 fi
             else
-                echo "      ⏭️  Skipping '$remote'."
+                echo ""
+                echo "   ⚠️  Push to '$remote' failed."
+                echo "      Remote may have diverged."
+                
+                read -rp "      Do you want to FORCE PUSH to '$remote'? [y/N]: " force_choice
+                if [[ "$force_choice" =~ ^[Yy]$ ]]; then
+                    echo "      🔥 Force pushing to '$remote'..."
+                    if git push --force-with-lease "$remote" "$branch"; then
+                        echo "      ✅ Force push complete."
+                    else
+                        echo "      ❌ Force push failed (Remote has newer work)."
+                    fi
+                else
+                    echo "      ⏭️  Skipping '$remote'."
+                fi
             fi
         fi
     done
@@ -335,6 +346,7 @@ main() {
             -cp|--commit-push) DO_COMMIT=true; DO_PULL=false; DO_PUSH=true; shift ;;
             -r|--remote) specified_remote="$2"; shift 2 ;;
             -C|--create-remotes) CREATE_REMOTES=true; shift ;;
+            -f|--force) FORCE_PUSH=true; shift ;;
             -*) echo "Unknown option: $1"; _usage; exit 1 ;;
             *) target_dir="$1"; shift ;;
         esac
