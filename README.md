@@ -36,6 +36,9 @@ The main reason for creating this was issues with the git plugin on Obsidian for
 
 # Commit and push (skip pull)
 ./gsync -cp [directory_path]
+
+# Specify remote for pull
+./gsync -r origin [directory_path]
 ```
 
 ## Requirements

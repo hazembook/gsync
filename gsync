@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# git-sync-gitlab.sh: v6 - Multi-Remote Support
+# gsync: A provider-agnostic git sync script
 #
 
 set -o pipefail
@@ -22,6 +22,9 @@ Modes:
   -p,  --push-only   Push to ALL remotes (skips pull).
   -u,  --update-only Pull from PRIMARY remote only.
   -cp, --commit-push Commit and Push (SKIP PULL).
+
+Options:
+  -r,  --remote      Remote to use for pull (default: origin or first remote)
 
 Arguments:
   directory_path     Optional. Defaults to current directory.
@@ -140,6 +143,7 @@ step_push() {
 
 main() {
     local target_dir="."
+    local specified_remote=""
     
     # 1. Parse Arguments
     while [[ $# -gt 0 ]]; do
@@ -149,6 +153,7 @@ main() {
             -p|--push-only)   DO_COMMIT=false; DO_PULL=false; DO_PUSH=true; shift ;;
             -u|--update-only) DO_COMMIT=false; DO_PULL=true; DO_PUSH=false; shift ;;
             -cp|--commit-push) DO_COMMIT=true; DO_PULL=false; DO_PUSH=true; shift ;;
+            -r|--remote) specified_remote="$2"; shift 2 ;;
             -*) echo "Unknown option: $1"; _usage; exit 1 ;;
             *) target_dir="$1"; shift ;;
         esac
@@ -162,13 +167,6 @@ main() {
     if ! command -v gh >/dev/null 2>&1 && ! command -v glab >/dev/null 2>&1; then
         _check_ssh_keys
     fi
-    
-    # Only check glab if we are strictly pushing to gitlab or initializing
-    if command -v glab >/dev/null; then
-        HAS_GLAB=true
-    else
-        HAS_GLAB=false
-    fi
 
     # 3. Enter Directory & Find Root
     cd "$target_dir" || exit 1
@@ -181,20 +179,39 @@ main() {
 
     # 4. Handle New Repo
     if [[ "$IS_NEW_REPO" == "true" ]]; then
-        if [[ "$HAS_GLAB" == "false" ]]; then echo "Error: 'glab' required for new repo setup."; exit 1; fi
-        glab auth status &> /dev/null || { echo "Error: Run 'glab auth login'."; exit 1; }
+        local cli=""
+        if command -v gh >/dev/null 2>&1; then
+            cli="gh"
+        elif command -v glab >/dev/null 2>&1; then
+            cli="glab"
+        else
+            echo "Error: 'gh' or 'glab' required for new repo setup."; exit 1
+        fi
+        
+        if [[ "$cli" == "glab" ]]; then
+            glab auth status &> /dev/null || { echo "Error: Run 'glab auth login'."; exit 1; }
+        elif [[ "$cli" == "gh" ]]; then
+            gh auth status &> /dev/null || { echo "Error: Run 'gh auth login'."; exit 1; }
+        fi
         
         git init -b main
         git config core.quotePath false
         git add .
         git commit -m "Initial commit"
+        
         local default_name; default_name=$(basename "$(pwd)")
         read -rp "Repo name (default: $default_name): " repo_name
         repo_name=${repo_name:-$default_name}
-        glab repo create "$repo_name" --private || exit 1
-        local url; url=$(glab repo view "$repo_name" --json "sshUrlToRepo" --jq ".sshUrlToRepo")
-        git remote add origin "$url"
-        git push -u origin main
+        
+        if [[ "$cli" == "gh" ]]; then
+            gh repo create "$repo_name" --private --source=. --push --origin origin --branch main
+        elif [[ "$cli" == "glab" ]]; then
+            glab repo create "$repo_name" --private || exit 1
+            local url; url=$(glab repo view "$repo_name" --json "sshUrlToRepo" --jq ".sshUrlToRepo")
+            git remote add origin "$url"
+            git push -u origin main
+        fi
+        
         echo "✅ Setup complete."; exit 0
     fi
 
@@ -203,14 +220,18 @@ main() {
     if [[ -z "$current_branch" ]]; then echo "Error: Detached HEAD."; exit 1; fi
 
     # DETERMINE PRIMARY REMOTE (For Pulling)
-    # Priority: 1. Remote with 'gitlab.com' 2. 'origin' 3. First available remote
     local primary_remote=""
-    for r in $(git remote); do
-        if git remote get-url "$r" | grep -q "gitlab.com"; then primary_remote="$r"; break; fi
-    done
-    if [[ -z "$primary_remote" ]]; then
-        if git remote | grep -q "^origin$"; then primary_remote="origin"; 
-        else primary_remote=$(git remote | head -n 1); fi
+    if [[ -n "$specified_remote" ]]; then
+        if git remote | grep -q "^${specified_remote}$"; then
+            primary_remote="$specified_remote"
+        else
+            echo "Error: Remote '$specified_remote' not found."
+            exit 1
+        fi
+    elif git remote | grep -q "^origin$"; then
+        primary_remote="origin"
+    else
+        primary_remote=$(git remote | head -n 1)
     fi
 
     if [[ -z "$primary_remote" ]]; then echo "Error: No remotes found."; exit 1; fi
