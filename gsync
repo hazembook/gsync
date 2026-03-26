@@ -161,23 +161,36 @@ _create_remotes() {
             remote_choice=${remote_choice:-1}
             
             local chosen_remote="${created_remotes[$((remote_choice-1))]}"
-            local current_origin=""
             
-            # Find and swap remotes
+            # Find remotes with each provider
+            local github_remote=""
+            local gitlab_remote=""
+            
             for remote in $(git remote); do
-                if git remote get-url "$remote" 2>/dev/null | grep -q "$chosen_remote"; then
-                    current_origin="$remote"
-                    break
+                local url
+                url=$(git remote get-url "$remote" 2>/dev/null)
+                if echo "$url" | grep -q "github.com"; then
+                    github_remote="$remote"
+                elif echo "$url" | grep -q "gitlab.com"; then
+                    gitlab_remote="$remote"
                 fi
             done
             
-            if [[ -n "$current_origin" && "$current_origin" != "origin" ]]; then
-                # Rename current to temp, then origin to other
-                git remote rename "$current_origin" temp 2>/dev/null || true
-                if git remote | grep -q "^origin$"; then
-                    git remote rename origin "$chosen_remote" 2>/dev/null || true
+            # Swap to make chosen remote the origin
+            if [[ "$chosen_remote" == "github" && "$github_remote" != "origin" ]]; then
+                if [[ "$gitlab_remote" == "origin" ]]; then
+                    git remote rename origin gitlab
                 fi
-                git remote rename temp origin 2>/dev/null || true
+                if [[ -n "$github_remote" && "$github_remote" != "origin" ]]; then
+                    git remote rename "$github_remote" origin
+                fi
+            elif [[ "$chosen_remote" == "gitlab" && "$gitlab_remote" != "origin" ]]; then
+                if [[ "$github_remote" == "origin" ]]; then
+                    git remote rename origin github
+                fi
+                if [[ -n "$gitlab_remote" && "$gitlab_remote" != "origin" ]]; then
+                    git remote rename "$gitlab_remote" origin
+                fi
             fi
         fi
         
