@@ -234,11 +234,12 @@ main() {
         primary_remote=$(git remote | head -n 1)
     fi
 
-    # Require remote only if pulling or pushing
-    if [[ "$DO_PULL" == "true" || "$DO_PUSH" == "true" ]]; then
-        if [[ -z "$primary_remote" ]]; then
-            echo "Error: No remotes found. Use '-c' to commit only."
-            exit 1
+    # Auto-adjust mode if no remote exists
+    if [[ -z "$primary_remote" ]]; then
+        if [[ "$DO_PULL" == "true" || "$DO_PUSH" == "true" ]]; then
+            echo "Warning: No remotes found. Switching to commit-only mode."
+            DO_PULL=false
+            DO_PUSH=false
         fi
     fi
 
