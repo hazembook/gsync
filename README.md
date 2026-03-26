@@ -41,6 +41,9 @@ The main reason for creating this was issues with the git plugin on Obsidian for
 ## Requirements
 
 - `git` - required
+- SSH key configured for your git provider (GitHub, GitLab, etc.)
+  - Test GitHub: `ssh -T git@github.com`
+  - Test GitLab: `ssh -T git@gitlab.com`
 
 ### Optional (for new repo setup)
 

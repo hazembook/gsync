@@ -32,6 +32,24 @@ _get_current_branch() {
     git branch --show-current
 }
 
+_check_ssh_keys() {
+    local github_ok=false
+    local gitlab_ok=false
+    
+    if ssh -T git@github.com -o ConnectTimeout=5 -o StrictHostKeyChecking=no 2>&1 | grep -q "successfully authenticated"; then
+        github_ok=true
+    fi
+    
+    if ssh -T git@gitlab.com -o ConnectTimeout=5 -o StrictHostKeyChecking=no 2>&1 | grep -q "successfully authenticated"; then
+        gitlab_ok=true
+    fi
+    
+    if [[ "$github_ok" == "false" && "$gitlab_ok" == "false" ]]; then
+        echo "Warning: No SSH key configured for GitHub or GitLab."
+        echo "   Configure your SSH key to enable push/pull operations."
+    fi
+}
+
 step_commit() {
     echo "--- Step: Commit ---"
     
@@ -139,6 +157,11 @@ main() {
     # 2. Environment Checks
     if [[ ! -d "$target_dir" ]]; then echo "Error: Directory '$target_dir' not found."; exit 1; fi
     command -v git >/dev/null || { echo "Error: git missing."; exit 1; }
+    
+    # Check for at least one auth method (SSH keys or CLI)
+    if ! command -v gh >/dev/null 2>&1 && ! command -v glab >/dev/null 2>&1; then
+        _check_ssh_keys
+    fi
     
     # Only check glab if we are strictly pushing to gitlab or initializing
     if command -v glab >/dev/null; then
