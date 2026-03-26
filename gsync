@@ -229,6 +229,9 @@ _create_remotes() {
         # Set upstream to origin by default
         if git remote | grep -q "^origin$"; then
             git branch --set-upstream-to=origin/main main 2>/dev/null || true
+            # Also ensure branch section exists in config
+            git config branch.main.remote origin 2>/dev/null || true
+            git config branch.main.merge refs/heads/main 2>/dev/null || true
         fi
     else
         echo "ℹ️  All available remotes already configured."
