@@ -5,12 +5,10 @@
 
 set -o pipefail
 
-# --- Configuration ---
 DO_COMMIT=true
 DO_PULL=true
 DO_PUSH=true
-
-# --- Helper Functions ---
+CREATE_REMOTES=false
 
 _usage() {
     cat <<EOF
@@ -25,6 +23,8 @@ Modes:
 
 Options:
   -r,  --remote      Remote to use for pull (default: origin or first remote)
+  -C,  --create-remotes Create remotes for available providers (GitHub, GitLab)
+  -h,  --help        Show this help message
 
 Arguments:
   directory_path     Optional. Defaults to current directory.
@@ -53,10 +53,114 @@ _check_ssh_keys() {
     fi
 }
 
+_create_remotes() {
+    local default_name; default_name=$(basename "$(pwd)")
+    read -rp "Repository name (default: $default_name): " repo_name
+    repo_name=${repo_name:-$default_name}
+    
+    local created_remotes=()
+    
+    # GitHub
+    if command -v gh >/dev/null 2>&1; then
+        if gh auth status &>/dev/null; then
+            # Check if already have a GitHub remote
+            local has_github_remote=false
+            for remote in $(git remote); do
+                if git remote get-url "$remote" 2>/dev/null | grep -q "github.com"; then
+                    has_github_remote=true
+                    break
+                fi
+            done
+            
+            if [[ "$has_github_remote" == "true" ]]; then
+                echo "ℹ️  GitHub remote already exists."
+            elif gh repo view "$repo_name" &>/dev/null; then
+                echo "ℹ️  GitHub repo already exists."
+                local gh_remote="origin"
+                if git remote | grep -q "^origin$"; then
+                    gh_remote="github"
+                fi
+                local gh_url
+                gh_url=$(gh repo view "$repo_name" --json "sshUrl" -q ".sshUrl")
+                git remote add "$gh_remote" "$gh_url" 2>/dev/null || true
+                git push -u "$gh_remote" main 2>/dev/null || true
+                created_remotes+=(github)
+            else
+                echo "Creating GitHub repository..."
+                local gh_remote="origin"
+                if git remote | grep -q "^origin$"; then
+                    gh_remote="github"
+                fi
+                if gh repo create "$repo_name" --private --source=. --push -r "$gh_remote" 2>/dev/null; then
+                    created_remotes+=(github)
+                    echo "✅ GitHub repository created."
+                else
+                    echo "⚠️  GitHub repo creation failed."
+                fi
+            fi
+        else
+            echo "⚠️  GitHub not authenticated. Run 'gh auth login'."
+        fi
+    fi
+    
+    # GitLab
+    if command -v glab >/dev/null 2>&1; then
+        if glab auth status &>/dev/null; then
+            # Check if already have a GitLab remote
+            local has_gitlab_remote=false
+            for remote in $(git remote); do
+                if git remote get-url "$remote" 2>/dev/null | grep -q "gitlab.com"; then
+                    has_gitlab_remote=true
+                    break
+                fi
+            done
+            
+            if [[ "$has_gitlab_remote" == "true" ]]; then
+                echo "ℹ️  GitLab remote already exists."
+            else
+                # Check if repo already exists on GitLab
+                if glab repo view "$repo_name" -F json 2>/dev/null | jq -r '.ssh_url_to_repo' | grep -q .; then
+                    echo "ℹ️  GitLab repo already exists."
+                else
+                    echo "Creating GitLab repository..."
+                    glab repo create "$repo_name" --private
+                fi
+                
+                local gl_remote="origin"
+                if git remote | grep -q "^origin$"; then
+                    gl_remote="gitlab"
+                fi
+                
+                local url
+                url=$(glab repo view "$repo_name" -F json 2>/dev/null | jq -r '.ssh_url_to_repo')
+                if [[ -n "$url" ]]; then
+                    git remote add "$gl_remote" "$url" 2>/dev/null || true
+                    git push -u "$gl_remote" main 2>/dev/null || true
+                    created_remotes+=(gitlab)
+                    echo "✅ GitLab repository created."
+                fi
+            fi
+        else
+            echo "⚠️  GitLab not authenticated. Run 'glab auth login'."
+        fi
+    fi
+    
+    if [[ ${#created_remotes[@]} -gt 0 ]]; then
+        git config --local gsync.remotes-created true
+        echo "✅ Remote repositories created: ${created_remotes[*]}"
+        
+        # Set upstream to origin by default
+        if git remote | grep -q "^origin$"; then
+            git branch --set-upstream-to=origin/main main 2>/dev/null || true
+        fi
+    else
+        echo "ℹ️  All available remotes already configured."
+    fi
+}
+
 step_commit() {
     echo "--- Step: Commit ---"
     
-    # Arabic/UTF-8 Filename Support
     git config core.quotePath false
 
     git add .
@@ -112,7 +216,6 @@ step_push() {
     local branch="$1"
     echo "--- Step: Push (All Remotes) ---"
     
-    # Loop through ALL defined remotes
     for remote in $(git remote); do
         echo "👉 Pushing to '$remote' / '$branch'..."
 
@@ -123,7 +226,6 @@ step_push() {
             echo "   ⚠️  Push to '$remote' failed."
             echo "      Remote may have diverged."
             
-            # Interactive Force Push Check
             read -rp "      Do you want to FORCE PUSH to '$remote'? [y/N]: " force_choice
             if [[ "$force_choice" =~ ^[Yy]$ ]]; then
                 echo "      🔥 Force pushing to '$remote'..."
@@ -139,8 +241,6 @@ step_push() {
     done
 }
 
-# --- Main Logic ---
-
 main() {
     local target_dir="."
     local specified_remote=""
@@ -154,6 +254,7 @@ main() {
             -u|--update-only) DO_COMMIT=false; DO_PULL=true; DO_PUSH=false; shift ;;
             -cp|--commit-push) DO_COMMIT=true; DO_PULL=false; DO_PUSH=true; shift ;;
             -r|--remote) specified_remote="$2"; shift 2 ;;
+            -C|--create-remotes) CREATE_REMOTES=true; shift ;;
             -*) echo "Unknown option: $1"; _usage; exit 1 ;;
             *) target_dir="$1"; shift ;;
         esac
@@ -177,47 +278,48 @@ main() {
         IS_NEW_REPO=true
     fi
 
-    # 4. Handle New Repo
+    # 4. Handle New Repo (not a git repo)
     if [[ "$IS_NEW_REPO" == "true" ]]; then
-        local cli=""
-        if command -v gh >/dev/null 2>&1; then
-            cli="gh"
-        elif command -v glab >/dev/null 2>&1; then
-            cli="glab"
-        else
-            echo "Error: 'gh' or 'glab' required for new repo setup."; exit 1
-        fi
-        
-        if [[ "$cli" == "glab" ]]; then
-            glab auth status &> /dev/null || { echo "Error: Run 'glab auth login'."; exit 1; }
-        elif [[ "$cli" == "gh" ]]; then
-            gh auth status &> /dev/null || { echo "Error: Run 'gh auth login'."; exit 1; }
-        fi
-        
         git init -b main
         git config core.quotePath false
         git add .
         git commit -m "Initial commit"
         
-        local default_name; default_name=$(basename "$(pwd)")
-        read -rp "Repo name (default: $default_name): " repo_name
-        repo_name=${repo_name:-$default_name}
-        
-        if [[ "$cli" == "gh" ]]; then
-            gh repo create "$repo_name" --private --source=. --push --origin origin --branch main
-        elif [[ "$cli" == "glab" ]]; then
-            glab repo create "$repo_name" --private || exit 1
-            local url; url=$(glab repo view "$repo_name" --json "sshUrlToRepo" --jq ".sshUrlToRepo")
-            git remote add origin "$url"
-            git push -u origin main
+        # Ask to create remotes on first run
+        if [[ "$CREATE_REMOTES" != "true" ]]; then
+            if command -v gh >/dev/null 2>&1 || command -v glab >/dev/null 2>&1; then
+                echo "Would you like to create remote repositories? (use -C to skip this prompt)"
+                read -rp "Create remotes on GitHub/GitLab? [y/N]: " create_choice
+                if [[ "$create_choice" =~ ^[Yy]$ ]]; then
+                    CREATE_REMOTES=true
+                fi
+            fi
         fi
         
-        echo "✅ Setup complete."; exit 0
+        if [[ "$CREATE_REMOTES" == "true" ]]; then
+            _create_remotes
+        fi
+        
+        # Check if we have remotes now
+        local has_remote=false
+        if git remote | grep -q .; then
+            has_remote=true
+        fi
+        
+        if [[ "$has_remote" == "false" ]]; then
+            DO_PULL=false
+            DO_PUSH=false
+        fi
     fi
 
     # 5. Handle Existing Repo
     local current_branch; current_branch=$(_get_current_branch)
     if [[ -z "$current_branch" ]]; then echo "Error: Detached HEAD."; exit 1; fi
+
+    # Create remotes if -C flag used (for existing repos)
+    if [[ "$CREATE_REMOTES" == "true" && "$IS_NEW_REPO" != "true" ]]; then
+        _create_remotes
+    fi
 
     # DETERMINE PRIMARY REMOTE (For Pulling)
     local primary_remote=""
@@ -237,7 +339,6 @@ main() {
     # Auto-adjust mode if no remote exists
     if [[ -z "$primary_remote" ]]; then
         if [[ "$DO_PULL" == "true" || "$DO_PUSH" == "true" ]]; then
-            echo "Warning: No remotes found. Switching to commit-only mode."
             DO_PULL=false
             DO_PUSH=false
         fi
