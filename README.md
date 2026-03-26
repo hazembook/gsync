@@ -22,23 +22,26 @@ The main reason for creating this was issues with the git plugin on Obsidian for
 ## Usage
 
 ```bash
-# Full sync (commit -> pull -> push)
-./gsync [directory_path]
+# Full sync (commit -> pull -> push) - uses current directory
+./gsync
+
+# Full sync with specific directory
+./gsync /path/to/repo
 
 # Commit only
-./gsync -c [directory_path]
+./gsync -c
 
 # Push only
-./gsync -p [directory_path]
+./gsync -p
 
 # Update/pull only
-./gsync -u [directory_path]
+./gsync -u
 
 # Commit and push (skip pull)
-./gsync -cp [directory_path]
+./gsync -cp
 
 # Specify remote for pull
-./gsync -r origin [directory_path]
+./gsync -r origin
 ```
 
 ## Requirements
