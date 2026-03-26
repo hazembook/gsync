@@ -20,6 +20,21 @@ The main reason for creating this was issues with the git plugin on Obsidian for
 - Optional repo creation via `gh` (GitHub) or `glab` (GitLab)
 - Create remotes on both GitHub and GitLab simultaneously
 - Choose which remote to use as primary (origin)
+- Automatic commit messages with timestamp and changed files list
+
+## Commit Message Format
+
+When gsync commits changes, it uses this format:
+```
+Sync: YYYY-MM-DD HH:MM:SS
+
+Changes:
+<file1>
+<file2>
+...
+```
+
+This helps track when syncs happened and what files changed.
 
 ## Usage
 
