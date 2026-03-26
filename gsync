@@ -59,11 +59,46 @@ _create_remotes() {
     repo_name=${repo_name:-$default_name}
     
     local created_remotes=()
+    local primary_remote=""
     
-    # GitHub
+    # Ask which provider to use as origin FIRST
+    local has_gh=false
+    local has_glab=false
+    
+    if command -v gh >/dev/null 2>&1 && gh auth status &>/dev/null; then
+        has_gh=true
+    fi
+    if command -v glab >/dev/null 2>&1 && glab auth status &>/dev/null; then
+        has_glab=true
+    fi
+    
+    if [[ "$has_gh" == "true" && "$has_glab" == "true" ]]; then
+        echo "Which remote would you like to use as origin (primary)?"
+        echo "  1) GitHub"
+        echo "  2) GitLab"
+        read -rp "Choice [1]: " provider_choice
+        provider_choice=${provider_choice:-1}
+        
+        if [[ "$provider_choice" == "1" ]]; then
+            primary_remote="github"
+        else
+            primary_remote="gitlab"
+        fi
+    elif [[ "$has_gh" == "true" ]]; then
+        primary_remote="github"
+    elif [[ "$has_glab" == "true" ]]; then
+        primary_remote="gitlab"
+    fi
+    
+    # Create GitHub remote
     if command -v gh >/dev/null 2>&1; then
         if gh auth status &>/dev/null; then
-            # Check if already have a GitHub remote
+            local gh_remote="origin"
+            if [[ "$primary_remote" != "github" ]]; then
+                gh_remote="github"
+            fi
+            
+            # Check if already have GitHub remote
             local has_github_remote=false
             for remote in $(git remote); do
                 if git remote get-url "$remote" 2>/dev/null | grep -q "github.com"; then
@@ -74,23 +109,21 @@ _create_remotes() {
             
             if [[ "$has_github_remote" == "true" ]]; then
                 echo "ℹ️  GitHub remote already exists."
+                if [[ "$primary_remote" == "github" && "$gh_remote" != "origin" ]]; then
+                    git remote rename github origin 2>/dev/null || true
+                fi
+                created_remotes+=(github)
             elif gh repo view "$repo_name" &>/dev/null; then
                 echo "ℹ️  GitHub repo already exists."
-                local gh_remote="origin"
-                if git remote | grep -q "^origin$"; then
-                    gh_remote="github"
-                fi
                 local gh_url
                 gh_url=$(gh repo view "$repo_name" --json "sshUrl" -q ".sshUrl")
-                git remote add "$gh_remote" "$gh_url" 2>/dev/null || true
-                git push -u "$gh_remote" main 2>/dev/null || true
-                created_remotes+=(github)
+                if [[ -n "$gh_url" ]]; then
+                    git remote add "$gh_remote" "$gh_url" 2>/dev/null || true
+                    git push -u "$gh_remote" main 2>/dev/null || true
+                    created_remotes+=(github)
+                fi
             else
                 echo "Creating GitHub repository..."
-                local gh_remote="origin"
-                if git remote | grep -q "^origin$"; then
-                    gh_remote="github"
-                fi
                 if gh repo create "$repo_name" --private --source=. --push -r "$gh_remote" 2>/dev/null; then
                     created_remotes+=(github)
                     echo "✅ GitHub repository created."
@@ -103,10 +136,15 @@ _create_remotes() {
         fi
     fi
     
-    # GitLab
+    # Create GitLab remote
     if command -v glab >/dev/null 2>&1; then
         if glab auth status &>/dev/null; then
-            # Check if already have a GitLab remote
+            local gl_remote="origin"
+            if [[ "$primary_remote" != "gitlab" ]]; then
+                gl_remote="gitlab"
+            fi
+            
+            # Check if already have GitLab remote
             local has_gitlab_remote=false
             for remote in $(git remote); do
                 if git remote get-url "$remote" 2>/dev/null | grep -q "gitlab.com"; then
@@ -117,6 +155,10 @@ _create_remotes() {
             
             if [[ "$has_gitlab_remote" == "true" ]]; then
                 echo "ℹ️  GitLab remote already exists."
+                if [[ "$primary_remote" == "gitlab" && "$gl_remote" != "origin" ]]; then
+                    git remote rename gitlab origin 2>/dev/null || true
+                fi
+                created_remotes+=(gitlab)
             else
                 # Check if repo already exists on GitLab
                 if glab repo view "$repo_name" -F json 2>/dev/null | jq -r '.ssh_url_to_repo' | grep -q .; then
@@ -124,11 +166,6 @@ _create_remotes() {
                 else
                     echo "Creating GitLab repository..."
                     GITLAB_CLI_TERMINAL_PROMPT=0 glab repo create "$repo_name" --private
-                fi
-                
-                local gl_remote="origin"
-                if git remote | grep -q "^origin$"; then
-                    gl_remote="gitlab"
                 fi
                 
                 local url
@@ -148,51 +185,6 @@ _create_remotes() {
     if [[ ${#created_remotes[@]} -gt 0 ]]; then
         git config --local gsync.remotes-created true
         echo "✅ Remote repositories created: ${created_remotes[*]}"
-        
-        # Ask user which remote they prefer as origin
-        if [[ ${#created_remotes[@]} -gt 1 ]]; then
-            echo "Which remote would you like to use as the primary (origin)?"
-            local i=1
-            for remote in "${created_remotes[@]}"; do
-                echo "  $i) $remote"
-                ((i++))
-            done
-            read -rp "Choice [1]: " remote_choice
-            remote_choice=${remote_choice:-1}
-            
-            local chosen_remote="${created_remotes[$((remote_choice-1))]}"
-            
-            # Find remotes with each provider
-            local github_remote=""
-            local gitlab_remote=""
-            
-            for remote in $(git remote); do
-                local url
-                url=$(git remote get-url "$remote" 2>/dev/null)
-                if echo "$url" | grep -q "github.com"; then
-                    github_remote="$remote"
-                elif echo "$url" | grep -q "gitlab.com"; then
-                    gitlab_remote="$remote"
-                fi
-            done
-            
-            # Swap to make chosen remote the origin
-            if [[ "$chosen_remote" == "github" && "$github_remote" != "origin" ]]; then
-                if [[ "$gitlab_remote" == "origin" ]]; then
-                    git remote rename origin gitlab
-                fi
-                if [[ -n "$github_remote" && "$github_remote" != "origin" ]]; then
-                    git remote rename "$github_remote" origin
-                fi
-            elif [[ "$chosen_remote" == "gitlab" && "$gitlab_remote" != "origin" ]]; then
-                if [[ "$github_remote" == "origin" ]]; then
-                    git remote rename origin github
-                fi
-                if [[ -n "$gitlab_remote" && "$gitlab_remote" != "origin" ]]; then
-                    git remote rename "$gitlab_remote" origin
-                fi
-            fi
-        fi
         
         # Set upstream to origin by default
         if git remote | grep -q "^origin$"; then
