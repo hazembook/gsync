@@ -123,7 +123,7 @@ _create_remotes() {
                     echo "ℹ️  GitLab repo already exists."
                 else
                     echo "Creating GitLab repository..."
-                    glab repo create "$repo_name" --private
+                    GITLAB_CLI_TERMINAL_PROMPT=0 glab repo create "$repo_name" --private
                 fi
                 
                 local gl_remote="origin"
