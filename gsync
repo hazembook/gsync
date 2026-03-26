@@ -149,6 +149,38 @@ _create_remotes() {
         git config --local gsync.remotes-created true
         echo "✅ Remote repositories created: ${created_remotes[*]}"
         
+        # Ask user which remote they prefer as origin
+        if [[ ${#created_remotes[@]} -gt 1 ]]; then
+            echo "Which remote would you like to use as the primary (origin)?"
+            local i=1
+            for remote in "${created_remotes[@]}"; do
+                echo "  $i) $remote"
+                ((i++))
+            done
+            read -rp "Choice [1]: " remote_choice
+            remote_choice=${remote_choice:-1}
+            
+            local chosen_remote="${created_remotes[$((remote_choice-1))]}"
+            local current_origin=""
+            
+            # Find and swap remotes
+            for remote in $(git remote); do
+                if git remote get-url "$remote" 2>/dev/null | grep -q "$chosen_remote"; then
+                    current_origin="$remote"
+                    break
+                fi
+            done
+            
+            if [[ -n "$current_origin" && "$current_origin" != "origin" ]]; then
+                # Rename current to temp, then origin to other
+                git remote rename "$current_origin" temp 2>/dev/null || true
+                if git remote | grep -q "^origin$"; then
+                    git remote rename origin "$chosen_remote" 2>/dev/null || true
+                fi
+                git remote rename temp origin 2>/dev/null || true
+            fi
+        fi
+        
         # Set upstream to origin by default
         if git remote | grep -q "^origin$"; then
             git branch --set-upstream-to=origin/main main 2>/dev/null || true
