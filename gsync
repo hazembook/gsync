@@ -234,7 +234,13 @@ main() {
         primary_remote=$(git remote | head -n 1)
     fi
 
-    if [[ -z "$primary_remote" ]]; then echo "Error: No remotes found."; exit 1; fi
+    # Require remote only if pulling or pushing
+    if [[ "$DO_PULL" == "true" || "$DO_PUSH" == "true" ]]; then
+        if [[ -z "$primary_remote" ]]; then
+            echo "Error: No remotes found. Use '-c' to commit only."
+            exit 1
+        fi
+    fi
 
     # Execute Steps
     if [[ "$DO_COMMIT" == "true" ]]; then step_commit; fi
