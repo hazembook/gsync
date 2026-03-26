@@ -186,6 +186,46 @@ _create_remotes() {
         git config --local gsync.remotes-created true
         echo "✅ Remote repositories created: ${created_remotes[*]}"
         
+        # Reorder remotes so origin is first in config
+        if git remote | grep -q "^origin$"; then
+            local all_remotes=($(git remote))
+            local has_origin_first=false
+            if [[ "${all_remotes[0]}" == "origin" ]]; then
+                has_origin_first=true
+            fi
+            
+            if [[ "$has_origin_first" == "false" ]]; then
+                # Delete and re-add origin to make it first
+                local origin_url
+                origin_url=$(git remote get-url origin)
+                local origin_fetch
+                origin_fetch=$(git config remote.origin.fetch)
+                git remote remove origin
+                
+                # Remove other remote temporarily if exists
+                local other_remote=""
+                for rem in "${all_remotes[@]}"; do
+                    if [[ "$rem" != "origin" ]]; then
+                        other_remote="$rem"
+                        break
+                    fi
+                done
+                
+                if [[ -n "$other_remote" ]]; then
+                    local other_url=$(git remote get-url "$other_remote")
+                    local other_fetch=$(git config "remote.$other_remote.fetch")
+                    git remote remove "$other_remote"
+                    git remote add origin "$origin_url"
+                    git config remote.origin.fetch "$origin_fetch"
+                    git remote add "$other_remote" "$other_url"
+                    git config "remote.$other_remote.fetch" "$other_fetch"
+                else
+                    git remote add origin "$origin_url"
+                    git config remote.origin.fetch "$origin_fetch"
+                fi
+            fi
+        fi
+        
         # Set upstream to origin by default
         if git remote | grep -q "^origin$"; then
             git branch --set-upstream-to=origin/main main 2>/dev/null || true
