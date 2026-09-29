@@ -1,19 +1,51 @@
-#!/bin/bash
+#!/usr/bin/env bash
 #
 # gsync: A provider-agnostic git sync script
 #
+# Default workflow: commit -> pull (primary remote) -> push (all remotes)
+#
+# Exit codes:
+#   0  success (every requested step completed or was legitimately skipped)
+#   1  a git step (commit / pull / push) failed
+#   2  usage or environment error
 
-set -o pipefail
+set -uo pipefail
 
-DO_COMMIT=true
-DO_PULL=true
-DO_PUSH=true
+PROG=${0##*/}
+
+MODE="sync"            # sync | commit | push | update | commit-push
 CREATE_REMOTES=false
 FORCE_PUSH=false
+SPECIFIED_REMOTE=""
+TARGET_DIR="."
+TARGET_SET=false
+IS_NEW_REPO=false
+INTERACTIVE=false
+[[ -t 0 ]] && INTERACTIVE=true
+
+FETCHED_REMOTES=""     # remotes already fetched during this run
+PUSH_FAILED=()         # remotes that could not be pushed
+CREATED_REMOTES=()     # remotes added by _create_remotes
+CREATE_FAILED=false    # a provider failed during _create_remotes
+
+# --------------------------------------------------------------------------
+# Output helpers
+# --------------------------------------------------------------------------
+_info() { printf '%s\n' "$*"; }
+_warn() { printf '%s\n' "$*" >&2; }
+_err()  { printf '%s\n' "$*" >&2; }
+
+# _die <exit_code> <message...>
+_die() {
+    local code="$1"
+    shift
+    (($# > 0)) && printf '%s\n' "$*" >&2
+    exit "$code"
+}
 
 _usage() {
     cat <<EOF
-Usage: $(basename "$0") [options] [directory_path]
+Usage: $PROG [options] [directory_path]
 
 Modes:
   (default)          Full Sync: Commit -> Pull (Primary) -> Push (All Remotes)
@@ -23,427 +55,752 @@ Modes:
   -cp, --commit-push Commit and Push (SKIP PULL).
 
 Options:
-  -r,  --remote      Remote to use for pull (default: origin or first remote)
+  -r,  --remote         Remote to use for pull (default: origin or first remote)
   -C,  --create-remotes Create remotes for available providers (GitHub, GitLab)
-  -f,  --force       Force push to all remotes (with --force-with-lease)
-  -h,  --help        Show this help message
+  -f,  --force          Force push to all remotes (with --force-with-lease)
+  -h,  --help           Show this help message
 
 Arguments:
-  directory_path     Optional. Defaults to current directory.
+  directory_path        Optional. Defaults to current directory.
+
+Exit codes:
+  0 success   1 a git step failed   2 usage/environment error
 EOF
 }
 
-_get_current_branch() {
-    git branch --show-current
+# ask <var> <prompt> [default]
+# Prompts on a terminal; otherwise the default is used and status 1 returned.
+ask() {
+    local __var="$1" __prompt="$2" __default="${3-}" __reply=""
+    if [[ "$INTERACTIVE" != "true" ]]; then
+        printf -v "$__var" '%s' "$__default"
+        return 1
+    fi
+    read -r -p "$__prompt" __reply || __reply=""
+    [[ -z "$__reply" ]] && __reply="$__default"
+    printf -v "$__var" '%s' "$__reply"
+    return 0
 }
 
-_check_ssh_keys() {
-    local has_gh=false
-    local has_glab=false
-    
-    if command -v gh >/dev/null 2>&1; then
-        has_gh=true
-    fi
-    if command -v glab >/dev/null 2>&1; then
-        has_glab=true
-    fi
-    
-    if [[ "$has_gh" == "false" && "$has_glab" == "false" ]]; then
-        echo "Warning: No CLI tools (gh, glab) detected."
-        echo "   Make sure you have SSH keys configured for your git provider."
-        echo "   Test: ssh -T git@github.com"
-    fi
-}
-
-_create_remotes() {
-    local default_name; default_name=$(basename "$(pwd)")
-    read -rp "Repository name (default: $default_name): " repo_name
-    repo_name=${repo_name:-$default_name}
-    
-    local created_remotes=()
-    local primary_remote=""
-    
-    # Ask which provider to use as origin FIRST
-    local has_gh=false
-    local has_glab=false
-    
-    if command -v gh >/dev/null 2>&1 && gh auth status &>/dev/null; then
-        has_gh=true
-    fi
-    if command -v glab >/dev/null 2>&1 && glab auth status &>/dev/null; then
-        has_glab=true
-    fi
-    
-    if [[ "$has_gh" == "true" && "$has_glab" == "true" ]]; then
-        echo "Which remote would you like to use as origin (primary)?"
-        echo "  1) GitHub"
-        echo "  2) GitLab"
-        read -rp "Choice [1]: " provider_choice
-        provider_choice=${provider_choice:-1}
-        
-        if [[ "$provider_choice" == "1" ]]; then
-            primary_remote="github"
-        else
-            primary_remote="gitlab"
-        fi
-    elif [[ "$has_gh" == "true" ]]; then
-        primary_remote="github"
-    elif [[ "$has_glab" == "true" ]]; then
-        primary_remote="gitlab"
-    fi
-    
-    # Create GitHub remote
-    if command -v gh >/dev/null 2>&1; then
-        if gh auth status &>/dev/null; then
-            local gh_remote="origin"
-            if [[ "$primary_remote" != "github" ]]; then
-                gh_remote="github"
-            fi
-            
-            # Check if already have GitHub remote
-            local has_github_remote=false
-            for remote in $(git remote); do
-                if git remote get-url "$remote" 2>/dev/null | grep -q "github.com"; then
-                    has_github_remote=true
-                    break
-                fi
-            done
-            
-            if [[ "$has_github_remote" == "true" ]]; then
-                echo "ℹ️  GitHub remote already exists."
-                if [[ "$primary_remote" == "github" && "$gh_remote" != "origin" ]]; then
-                    git remote rename github origin 2>/dev/null || true
-                fi
-                created_remotes+=(github)
-            elif gh repo view "$repo_name" &>/dev/null; then
-                echo "ℹ️  GitHub repo already exists."
-                local gh_url
-                gh_url=$(gh repo view "$repo_name" --json "sshUrl" -q ".sshUrl")
-                if [[ -n "$gh_url" ]]; then
-                    git remote add "$gh_remote" "$gh_url" 2>/dev/null || true
-                    git push -u "$gh_remote" main 2>/dev/null || true
-                    created_remotes+=(github)
-                fi
-            else
-                echo "Creating GitHub repository..."
-                if gh repo create "$repo_name" --private --source=. --push -r "$gh_remote" 2>/dev/null; then
-                    created_remotes+=(github)
-                    echo "✅ GitHub repository created."
-                else
-                    echo "⚠️  GitHub repo creation failed."
-                fi
-            fi
-        else
-            echo "⚠️  GitHub not authenticated. Run 'gh auth login'."
-        fi
-    fi
-    
-    # Create GitLab remote
-    if command -v glab >/dev/null 2>&1; then
-        if glab auth status &>/dev/null; then
-            local gl_remote="origin"
-            if [[ "$primary_remote" != "gitlab" ]]; then
-                gl_remote="gitlab"
-            fi
-            
-            # Check if already have GitLab remote
-            local has_gitlab_remote=false
-            for remote in $(git remote); do
-                if git remote get-url "$remote" 2>/dev/null | grep -q "gitlab.com"; then
-                    has_gitlab_remote=true
-                    break
-                fi
-            done
-            
-            if [[ "$has_gitlab_remote" == "true" ]]; then
-                echo "ℹ️  GitLab remote already exists."
-                if [[ "$primary_remote" == "gitlab" && "$gl_remote" != "origin" ]]; then
-                    git remote rename gitlab origin 2>/dev/null || true
-                fi
-                created_remotes+=(gitlab)
-            else
-                # Check if repo already exists on GitLab
-                if glab repo view "$repo_name" -F json 2>/dev/null | jq -r '.ssh_url_to_repo' | grep -q .; then
-                    echo "ℹ️  GitLab repo already exists."
-                else
-                    echo "Creating GitLab repository..."
-                    GITLAB_CLI_TERMINAL_PROMPT=0 glab repo create "$repo_name" --private
-                fi
-                
-                local url
-                url=$(glab repo view "$repo_name" -F json 2>/dev/null | jq -r '.ssh_url_to_repo')
-                if [[ -n "$url" ]]; then
-                    git remote add "$gl_remote" "$url" 2>/dev/null || true
-                    git push -u "$gl_remote" main 2>/dev/null || true
-                    created_remotes+=(gitlab)
-                    echo "✅ GitLab repository created."
-                fi
-            fi
-        else
-            echo "⚠️  GitLab not authenticated. Run 'glab auth login'."
-        fi
-    fi
-    
-    if [[ ${#created_remotes[@]} -gt 0 ]]; then
-        git config --local gsync.remotes-created true
-        echo "✅ Remote repositories created: ${created_remotes[*]}"
-        
-        # Reorder remotes so origin is first in config
-        if git remote | grep -q "^origin$"; then
-            local all_remotes=($(git remote))
-            local has_origin_first=false
-            if [[ "${all_remotes[0]}" == "origin" ]]; then
-                has_origin_first=true
-            fi
-            
-            if [[ "$has_origin_first" == "false" ]]; then
-                # Delete and re-add origin to make it first
-                local origin_url
-                origin_url=$(git remote get-url origin)
-                local origin_fetch
-                origin_fetch=$(git config remote.origin.fetch)
-                git remote remove origin
-                
-                # Remove other remote temporarily if exists
-                local other_remote=""
-                for rem in "${all_remotes[@]}"; do
-                    if [[ "$rem" != "origin" ]]; then
-                        other_remote="$rem"
-                        break
-                    fi
-                done
-                
-                if [[ -n "$other_remote" ]]; then
-                    local other_url=$(git remote get-url "$other_remote")
-                    local other_fetch=$(git config "remote.$other_remote.fetch")
-                    git remote remove "$other_remote"
-                    git remote add origin "$origin_url"
-                    git config remote.origin.fetch "$origin_fetch"
-                    git remote add "$other_remote" "$other_url"
-                    git config "remote.$other_remote.fetch" "$other_fetch"
-                else
-                    git remote add origin "$origin_url"
-                    git config remote.origin.fetch "$origin_fetch"
-                fi
-            fi
-        fi
-        
-        # Set upstream to origin by default
-        if git remote | grep -q "^origin$"; then
-            git branch --set-upstream-to=origin/main main 2>/dev/null || true
-            # Also ensure branch section exists in config
-            git config branch.main.remote origin 2>/dev/null || true
-            git config branch.main.merge refs/heads/main 2>/dev/null || true
-        fi
+# Run an interactive-capable CLI (gh/glab): never let it hang on a pipe.
+_run_cli() {
+    if [[ "$INTERACTIVE" == "true" ]]; then
+        "$@"
     else
-        echo "ℹ️  All available remotes already configured."
+        "$@" </dev/null
     fi
 }
 
+# --------------------------------------------------------------------------
+# git helpers
+# --------------------------------------------------------------------------
+has_commits() { git rev-parse -q --verify HEAD >/dev/null 2>&1; }
+
+current_branch() { git symbolic-ref --quiet --short HEAD 2>/dev/null || true; }
+
+remote_exists() { git remote get-url "$1" >/dev/null 2>&1; }
+
+list_remotes() { git remote 2>/dev/null; }
+
+# Name of the unfinished git operation in this repo (rebase/merge/...), if any.
+git_unfinished_op() {
+    local gd
+    gd=$(git rev-parse --git-dir 2>/dev/null) || return 0
+    if [[ -d "$gd/rebase-merge" || -d "$gd/rebase-apply" ]]; then
+        printf 'rebase'
+    elif [[ -f "$gd/MERGE_HEAD" ]]; then
+        printf 'merge'
+    elif [[ -f "$gd/CHERRY_PICK_HEAD" ]]; then
+        printf 'cherry-pick'
+    elif [[ -f "$gd/REVERT_HEAD" ]]; then
+        printf 'revert'
+    fi
+    return 0
+}
+
+# Does refs/remotes/<remote>/<branch> exist locally (after a fetch)?
+tracking_branch_exists() { git rev-parse -q --verify "refs/remotes/$1/$2" >/dev/null 2>&1; }
+
+LAST_ERROR=""
+
+# _fetch <remote>: fetch (pruning deleted branches) once per remote per run.
+# 0 = ok, 1 = fail (LAST_ERROR holds git's output).
+_fetch() {
+    local remote="$1" err=""
+    if printf '%s' "$FETCHED_REMOTES" | grep -Fqx -- "$remote"; then
+        return 0
+    fi
+    if err=$(git fetch --quiet --prune "$remote" 2>&1); then
+        FETCHED_REMOTES="${FETCHED_REMOTES}${remote}"$'\n'
+        return 0
+    fi
+    LAST_ERROR="$err"
+    return 1
+}
+
+_require_identity() {
+    git var GIT_AUTHOR_IDENT >/dev/null 2>&1 && return 0
+    _err "❌ Git identity is not configured, so nothing can be committed."
+    _err "   Set it with:"
+    _err "     git config --global user.name  \"Your Name\""
+    _err "     git config --global user.email \"you@example.com\""
+    _err "   (or export GIT_AUTHOR_NAME / GIT_AUTHOR_EMAIL)."
+    return 1
+}
+
+# After a successful rebase the worktree can still hold conflict markers when
+# the autostash could not be re-applied (git exits 0 in that case!).
+# Returns 1 and explains the leftover state when that happened.
+_check_pull_result() {
+    local unmerged
+    unmerged=$(git diff --name-only --diff-filter=U 2>/dev/null)
+    [[ -z "$unmerged" ]] && return 0
+
+    _err "❌ The pull itself succeeded, but your uncommitted changes could not be"
+    _err "   re-applied on top of it. These files contain conflict markers:"
+    printf '%s\n' "$unmerged" | sed 's/^/     /' >&2
+    if git stash list 2>/dev/null | head -n 1 | grep -qi autostash; then
+        _err "   Your original changes are safe in the stash ('git stash list')."
+        _err "   Fix the files above, then discard it:  git stash drop"
+        _err "   (or 'git checkout -- <file>' to drop your changes instead)."
+    fi
+    return 1
+}
+
+# Find an existing remote whose URL mentions <host>. Prints its name.
+find_remote_by_host() {
+    local host="$1" r url
+    while IFS= read -r r; do
+        [[ -n "$r" ]] || continue
+        url=$(git remote get-url "$r" 2>/dev/null) || continue
+        case "$url" in
+            *"$host"*) printf '%s\n' "$r"; return 0 ;;
+        esac
+    done <<< "$(list_remotes)"
+    return 1
+}
+
+# _free_remote_name <preferred>: first unused name (<preferred>, <preferred>-1, ...)
+free_remote_name() {
+    local base="$1" name="$1" n=1
+    while remote_exists "$name"; do
+        name="${base}-${n}"
+        n=$((n + 1))
+    done
+    printf '%s\n' "$name"
+}
+
+# --------------------------------------------------------------------------
+# Steps
+# --------------------------------------------------------------------------
 step_commit() {
     echo "--- Step: Commit ---"
-    
-    git config core.quotePath false
 
-    git add .
-    
-    if ! git diff-index --quiet HEAD; then
-        local changed_files
-        changed_files=$(git diff --name-only --cached)
-        
-        local commit_msg
-        commit_msg=$(printf "Sync: %s\n\nChanges:\n%s" "$(date +"%Y-%m-%d %H:%M:%S")" "$changed_files")
-        
-        git commit -m "$commit_msg"
-        echo "✅ Local changes committed."
-    else
-        echo "No local changes to commit."
+    local err=""
+    if ! err=$(git add -A -- . 2>&1); then
+        _err "❌ 'git add' failed:"
+        _err "$err"
+        return 1
     fi
+
+    if git diff --cached --quiet --; then
+        _info "   No local changes to commit."
+        return 0
+    fi
+
+    _require_identity || return 1
+
+    local file_list count msg
+    file_list=$(git -c core.quotePath=false diff --cached --name-only)
+    count=$(printf '%s\n' "$file_list" | grep -c .)
+
+    if (( count > 100 )); then
+        file_list=$(printf '%s\n' "$file_list" | head -n 100)
+        file_list="${file_list}
+... and $((count - 100)) more file(s)"
+    fi
+
+    msg=$(printf 'Sync: %s\n\nChanges:\n%s' "$(date '+%Y-%m-%d %H:%M:%S')" "$file_list")
+
+    if ! err=$(git commit -q -m "$msg" -- 2>&1); then
+        _err "❌ 'git commit' failed:"
+        _err "$err"
+        return 1
+    fi
+
+    _info "   ✅ Committed $count file(s)."
+    return 0
+}
+
+# Extract the file list git prints when untracked files block an update.
+parse_overwritten_files() {
+    printf '%s\n' "$1" | awk '
+        /would be overwritten/ { grab = 1; next }
+        grab {
+            if ($0 ~ /^[ \t]+/) { sub(/^[ \t]+/, ""); print; next }
+            if ($0 ~ /^[ \t]*$/) { next }
+            exit
+        }'
+}
+
+# Move the given untracked files aside, keeping the local copy as <file>.gsync-bak.
+# Prints one "old -> new" line per file it moved (the caller checks the output).
+move_aside_untracked() {
+    local files="$1" f out="" bak n
+    # Snapshot the untracked list first so we never touch anything else.
+    out=$(git -c core.quotePath=false ls-files --others --exclude-standard 2>/dev/null)
+    while IFS= read -r f; do
+        [[ -n "$f" && -e "$f" ]] || continue
+        # only ever touch files git still considers untracked
+        printf '%s\n' "$out" | grep -Fqx -- "$f" || continue
+        bak="$f.gsync-bak"
+        n=0
+        while [[ -e "$bak" ]]; do
+            n=$((n + 1))
+            bak="$f.gsync-bak.$n"
+        done
+        if mv -- "$f" "$bak"; then
+            printf '%s -> %s\n' "$f" "$bak"
+        fi
+    done <<< "$files"
+    return 0
 }
 
 step_pull() {
-    local remote="$1"
-    local branch="$2"
+    local remote="$1" branch="$2"
     echo "--- Step: Pull (Primary: $remote) ---"
-    
-    if git pull "$remote" "$branch" --rebase; then
-        echo "✅ Pull successful."
-    else
-        echo "⚠️  Pull failed."
-        
-        # Smart Pull: Handle untracked file collisions
-        if git status | grep -q "The following untracked working tree files would be overwritten by merge"; then
-            echo "   Reason: Untracked files locally exist on remote."
-            echo "   Attempting to stash, pull, and pop..."
-            
-            git add . 
-            git stash
-            git pull "$remote" "$branch" --rebase
-            git stash pop
-            
-            if [[ $? -ne 0 ]]; then
-               echo "❌ Stash pop created conflicts. Please resolve manually."
-               exit 1
-            fi
-            echo "✅ Auto-fixed untracked file collision."
+
+    if ! _fetch "$remote"; then
+        _err "❌ Cannot reach remote '$remote':"
+        _err "$LAST_ERROR"
+        return 1
+    fi
+
+    if ! tracking_branch_exists "$remote" "$branch"; then
+        local heads avail=""
+        heads=$(git ls-remote --heads "$remote" 2>/dev/null) || heads=""
+        if [[ -z "$heads" ]]; then
+            _info "   Remote '$remote' has no branches yet (fresh repository) — nothing to pull."
         else
-            echo "❌ Error: Merge conflicts detected."
-            echo "   Resolve conflicts manually, then run 'git rebase --continue'."
-            exit 1
+            avail=$(printf '%s\n' "$heads" | awk '{ sub("refs/heads/", "", $2); printf "%s ", $2 }')
+            _warn "   ⚠️  Remote '$remote' has no branch '$branch' (available: ${avail% })."
+            _warn "      Pull skipped — pushing will create '$branch' on the remote."
+        fi
+        return 0
+    fi
+
+    local out rc=0
+    out=$(git rebase --autostash "refs/remotes/$remote/$branch" 2>&1) || rc=$?
+    if (( rc == 0 )); then
+        _check_pull_result || return 1
+        _info "   ✅ Pull successful."
+        return 0
+    fi
+
+    # Recover from untracked files blocking the update: keep both versions.
+    local offenders moved=""
+    offenders=$(parse_overwritten_files "$out")
+    if [[ -n "$offenders" ]]; then
+        moved=$(move_aside_untracked "$offenders")
+        if [[ -n "$moved" ]]; then
+            _warn "   ⚠️  Untracked file(s) also exist on the remote — kept both versions:"
+            printf '%s\n' "$moved" | sed 's/^/       /' >&2
+            out=$(git rebase --autostash "refs/remotes/$remote/$branch" 2>&1)
+            rc=$?
+            if (( rc == 0 )); then
+                _check_pull_result || return 1
+                _info "   ✅ Pull successful."
+                _warn "   ℹ️  Your local copy is the '*.gsync-bak' file; the pulled copy sits at the"
+                _warn "      original path. Merge them whenever convenient."
+                return 0
+            fi
         fi
     fi
+
+    if [[ -n "$(git_unfinished_op)" ]]; then
+        _err "❌ Pull from '$remote/$branch' stopped on conflicts."
+        _err "   Conflicting files:"
+        git diff --name-only --diff-filter=U | sed 's/^/     /' >&2
+        if git stash list 2>/dev/null | head -n 1 | grep -qi autostash; then
+            _err "   Your local changes are stashed — they are restored by 'git rebase --continue'"
+            _err "   (or 'git stash pop' if you abort)."
+        fi
+        _err "   Resolve the conflicts, then run:  git rebase --continue"
+        _err "   Or cancel the pull entirely:      git rebase --abort"
+        return 1
+    fi
+
+    _err "❌ Pull from '$remote' '$branch' failed:"
+    _err "$out"
+    return 1
+}
+
+_push_to() {
+    local remote="$1" branch="$2"
+    _info "👉 Pushing to '$remote' / '$branch'..."
+
+    if ! _fetch "$remote"; then
+        _err "   ❌ Cannot reach '$remote':"
+        _err "$LAST_ERROR"
+        PUSH_FAILED+=("$remote")
+        return 1
+    fi
+
+    local out rc=0
+    out=$(git push "$remote" "$branch" 2>&1) || rc=$?
+    if (( rc == 0 )); then
+        _info "   ✅ Success."
+        return 0
+    fi
+
+    # Work out (locale-independently) whether the remote holds commits we lack.
+    local local_only=0 remote_only=0 counts=""
+    if tracking_branch_exists "$remote" "$branch"; then
+        counts=$(git rev-list --left-right --count \
+            "${branch}...refs/remotes/${remote}/${branch}" 2>/dev/null) || counts=""
+        if [[ -n "$counts" ]]; then
+            local_only=$(printf '%s' "$counts" | awk '{ print $1 }')
+            remote_only=$(printf '%s' "$counts" | awk '{ print $2 }')
+        fi
+    fi
+    [[ "$local_only" =~ ^[0-9]+$ ]] || local_only=0
+    [[ "$remote_only" =~ ^[0-9]+$ ]] || remote_only=0
+
+    if (( remote_only > 0 )); then
+        if (( local_only == 0 )); then
+            _warn "   ⚠️  '$remote/$branch' is $remote_only commit(s) ahead of you and you have no"
+            _warn "      new commits — run '$PROG -u' to update first."
+            _warn "      (A force push would only rewind the remote; use 'git push --force' if intended.)"
+            PUSH_FAILED+=("$remote")
+            return 1
+        fi
+
+        _err "   ⚠️  Push rejected: '$remote' has $remote_only commit(s) you do not have"
+        _err "      and you have $local_only local commit(s) the remote does not."
+        local force_now=false
+        if [[ "$FORCE_PUSH" == "true" ]]; then
+            force_now=true
+        else
+            local choice=""
+            if ask choice "      Force push to '$remote' (discards the $remote_only remote commit(s))? [y/N]: " "n"; then
+                [[ "$choice" =~ ^[Yy]$ ]] && force_now=true
+            fi
+        fi
+
+        if [[ "$force_now" == "true" ]]; then
+            _info "   🔥 Force pushing to '$remote' (--force-with-lease)..."
+            if git push --force-with-lease "$remote" "$branch"; then
+                _info "   ✅ Force push complete."
+                return 0
+            fi
+            _err "   ❌ Force push failed."
+            PUSH_FAILED+=("$remote")
+            return 1
+        fi
+        _warn "      ⏭️  Skipping '$remote' (re-run with -f to force push)."
+        PUSH_FAILED+=("$remote")
+        return 1
+    fi
+
+    _err "   ❌ Push to '$remote' failed:"
+    _err "$out"
+    PUSH_FAILED+=("$remote")
+    return 1
 }
 
 step_push() {
     local branch="$1"
     echo "--- Step: Push (All Remotes) ---"
-    
-    for remote in $(git remote); do
-        echo "👉 Pushing to '$remote' / '$branch'..."
 
-        if git push "$remote" "$branch" 2>/dev/null; then
-            echo "   ✅ Success."
+    PUSH_FAILED=()
+
+    # Collect remotes first: a `while read <<< list` loop would own stdin and
+    # steal the input of any interactive prompt inside the loop body.
+    local line
+    local -a remotes=()
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && remotes+=("$line")
+    done <<< "$(list_remotes)"
+
+    local i
+    for ((i = 0; i < ${#remotes[@]}; i++)); do
+        _push_to "${remotes[$i]}" "$branch"
+    done
+
+    if ((${#PUSH_FAILED[@]} > 0)); then
+        _err "❌ Push failed for: ${PUSH_FAILED[*]}"
+        return 1
+    fi
+    return 0
+}
+
+# --------------------------------------------------------------------------
+# Remote creation
+# --------------------------------------------------------------------------
+_init_repo() {
+    _info "Initializing new repository in: $(pwd)"
+
+    git init -q || _die 2 "Error: 'git init' failed."
+
+    local branch
+    branch=$(current_branch)
+    if ! has_commits && [[ -z "$branch" || "$branch" == "master" ]]; then
+        git symbolic-ref HEAD refs/heads/main
+    fi
+    git config core.quotePath false
+
+    local err=""
+    if ! err=$(git add -A -- . 2>&1); then
+        _err "❌ 'git add' failed:"
+        _err "$err"
+        _die 1 "Error: could not stage the new repository."
+    fi
+    if ! git diff --cached --quiet --; then
+        _require_identity || _die 1 "Error: cannot create the initial commit."
+        if ! err=$(git commit -q -m "Initial commit" 2>&1); then
+            _err "❌ Initial commit failed:"
+            _err "$err"
+            _die 1 "Error: the repository was created, but the initial commit failed."
+        fi
+        _info "   ✅ Created initial commit."
+    fi
+}
+
+# _add_remote <name> <url> <label>: register a remote for _create_remotes.
+_add_remote() {
+    local rname="$1" rurl="$2" rlabel="$3" e=""
+    if e=$(git remote add "$rname" "$rurl" 2>&1); then
+        CREATED_REMOTES+=("$rname ($rlabel)")
+        return 0
+    fi
+    _err "❌ Could not add remote '$rname':"
+    _err "$e"
+    CREATE_FAILED=true
+    return 1
+}
+
+_create_remotes() {
+    echo "--- Step: Create Remotes ---"
+
+    local has_gh=false has_glab=false
+    if command -v gh >/dev/null 2>&1 && _run_cli gh auth status >/dev/null 2>&1; then
+        has_gh=true
+    fi
+    if command -v glab >/dev/null 2>&1 && _run_cli glab auth status >/dev/null 2>&1; then
+        has_glab=true
+    fi
+
+    if [[ "$has_gh" != "true" && "$has_glab" != "true" ]]; then
+        _err "❌ Cannot create remotes: no authenticated provider CLI found."
+        _err "   Install one and log in first:  gh auth login   |   glab auth login"
+        _die 2 "   (or add a remote manually: git remote add origin <git-url>)"
+    fi
+
+    local default_name=${PWD##*/}
+    default_name=${default_name// /-}
+
+    local repo_name=""
+    ask repo_name "Repository name (default: $default_name): " "$default_name"
+    repo_name=${repo_name:-$default_name}
+
+    # Which provider should own 'origin' (the primary/pull remote)?
+    local primary_provider=""
+    if [[ "$has_gh" == "true" && "$has_glab" == "true" ]]; then
+        local choice=""
+        ask choice "Choose the primary provider:  [1] GitHub  [2] GitLab [1]: " "1"
+        case "$choice" in
+            2|gitlab|GitLab) primary_provider="gitlab" ;;
+            *)               primary_provider="github" ;;
+        esac
+    elif [[ "$has_gh" == "true" ]]; then
+        primary_provider="github"
+    else
+        primary_provider="gitlab"
+    fi
+
+    local origin_free=false
+    remote_exists origin || origin_free=true
+
+    CREATED_REMOTES=()
+    CREATE_FAILED=false
+    local existing="" want="" name="" url="" err=""
+
+    # ---- GitHub ---------------------------------------------------------
+    if [[ "$has_gh" == "true" ]]; then
+        existing=$(find_remote_by_host "github.com")
+        if [[ -n "$existing" ]]; then
+            _info "   ℹ️  GitHub remote already exists ('$existing')."
         else
-            if [[ "$FORCE_PUSH" == "true" ]]; then
-                echo "   🔥 Force pushing to '$remote' (--force-with-lease)..."
-                if git push --force-with-lease "$remote" "$branch"; then
-                    echo "   ✅ Force push complete."
-                else
-                    echo "   ❌ Force push failed (Remote has newer work)."
-                fi
+            want="github"
+            [[ "$primary_provider" == "github" && "$origin_free" == "true" ]] && want="origin"
+            name=$(free_remote_name "$want")
+            url=""
+
+            if _run_cli gh repo view "$repo_name" >/dev/null 2>&1; then
+                _info "   ℹ️  GitHub repository '$repo_name' already exists — reusing it."
+                url=$(_run_cli gh repo view "$repo_name" --json sshUrl -q .sshUrl 2>/dev/null) || url=""
             else
-                echo ""
-                echo "   ⚠️  Push to '$remote' failed."
-                echo "      Remote may have diverged."
-                
-                read -rp "      Do you want to FORCE PUSH to '$remote'? [y/N]: " force_choice
-                if [[ "$force_choice" =~ ^[Yy]$ ]]; then
-                    echo "      🔥 Force pushing to '$remote'..."
-                    if git push --force-with-lease "$remote" "$branch"; then
-                        echo "      ✅ Force push complete."
-                    else
-                        echo "      ❌ Force push failed (Remote has newer work)."
-                    fi
+                _info "   Creating GitHub repository '$repo_name' (private)..."
+                if err=$(_run_cli gh repo create "$repo_name" --private 2>&1); then
+                    _info "   ✅ GitHub repository created."
+                    url=$(_run_cli gh repo view "$repo_name" --json sshUrl -q .sshUrl 2>/dev/null) || url=""
                 else
-                    echo "      ⏭️  Skipping '$remote'."
+                    _err "❌ GitHub repository creation failed:"
+                    _err "$err"
+                    CREATE_FAILED=true
+                fi
+            fi
+
+            if [[ -n "$url" ]]; then
+                _add_remote "$name" "$url" "github"
+            elif [[ "$CREATE_FAILED" != "true" ]]; then
+                _err "❌ Could not read the SSH URL of '$repo_name' from GitHub."
+                CREATE_FAILED=true
+            fi
+        fi
+    fi
+
+    # ---- GitLab ---------------------------------------------------------
+    if [[ "$has_glab" == "true" ]]; then
+        existing=$(find_remote_by_host "gitlab.com")
+        if [[ -n "$existing" ]]; then
+            _info "   ℹ️  GitLab remote already exists ('$existing')."
+        elif ! command -v jq >/dev/null 2>&1; then
+            _warn "   ⚠️  'jq' is required to read the GitLab repository URL — skipping GitLab."
+            _warn "      Install jq, then add it manually:"
+            _warn "      git remote add gitlab git@gitlab.com:<group>/$repo_name.git"
+            CREATE_FAILED=true
+        else
+            want="gitlab"
+            [[ "$primary_provider" == "gitlab" && "$origin_free" == "true" ]] && want="origin"
+            name=$(free_remote_name "$want")
+
+            if _run_cli glab repo view "$repo_name" >/dev/null 2>&1; then
+                _info "   ℹ️  GitLab repository '$repo_name' already exists — reusing it."
+            else
+                _info "   Creating GitLab repository '$repo_name' (private)..."
+                if err=$(GITLAB_CLI_TERMINAL_PROMPT=0 _run_cli glab repo create "$repo_name" --private 2>&1); then
+                    _info "   ✅ GitLab repository created."
+                else
+                    _err "❌ GitLab repository creation failed:"
+                    _err "$err"
+                    CREATE_FAILED=true
+                fi
+            fi
+
+            if [[ "$CREATE_FAILED" != "true" ]]; then
+                url=$(_run_cli glab repo view "$repo_name" -F json 2>/dev/null \
+                    | jq -r '.ssh_url_to_repo // empty') || url=""
+                if [[ -n "$url" && "$url" != "null" ]]; then
+                    _add_remote "$name" "$url" "gitlab"
+                else
+                    _err "❌ Could not read the SSH URL of '$repo_name' from GitLab."
+                    CREATE_FAILED=true
                 fi
             fi
         fi
-    done
+    fi
+
+    # ---- Summary --------------------------------------------------------
+    if ((${#CREATED_REMOTES[@]} > 0)); then
+        _info "   ✅ Remotes configured: ${CREATED_REMOTES[*]}"
+        local r
+        while IFS= read -r r; do
+            [[ -n "$r" ]] || continue
+            printf '      %-9s -> %s\n' "$r" "$(git remote get-url "$r")"
+        done <<< "$(list_remotes)"
+        if [[ "$origin_free" != "true" ]]; then
+            _info "      Note: 'origin' already existed and was left untouched — use"
+            _info "      '$PROG -r <name>' to pull from one of the remotes above."
+        fi
+        return 0
+    fi
+
+    if [[ "$CREATE_FAILED" == "true" ]]; then
+        _die 1 "❌ No remote could be created."
+    fi
+    _info "   ℹ️  All available provider remotes are already configured."
+    return 0
+}
+
+# --------------------------------------------------------------------------
+# main
+# --------------------------------------------------------------------------
+_set_target() {
+    if [[ "$TARGET_SET" == "true" ]]; then
+        _die 2 "Error: only one directory_path may be given ('$TARGET_DIR' and '$1')."
+    fi
+    TARGET_DIR="$1"
+    TARGET_SET=true
 }
 
 main() {
-    local target_dir="."
-    local specified_remote=""
-    
-    # 1. Parse Arguments
-    while [[ $# -gt 0 ]]; do
-        case $1 in
-            -h|--help) _usage; exit 0 ;;
-            -c|--commit-only) DO_COMMIT=true; DO_PULL=false; DO_PUSH=false; shift ;;
-            -p|--push-only)   DO_COMMIT=false; DO_PULL=false; DO_PUSH=true; shift ;;
-            -u|--update-only) DO_COMMIT=false; DO_PULL=true; DO_PUSH=false; shift ;;
-            -cp|--commit-push) DO_COMMIT=true; DO_PULL=false; DO_PUSH=true; shift ;;
-            -r|--remote) specified_remote="$2"; shift 2 ;;
-            -C|--create-remotes) CREATE_REMOTES=true; shift ;;
-            -f|--force) FORCE_PUSH=true; shift ;;
-            -*) echo "Unknown option: $1"; _usage; exit 1 ;;
-            *) target_dir="$1"; shift ;;
+    # 1. Parse arguments --------------------------------------------------
+    while (($# > 0)); do
+        case "$1" in
+            -h|--help)          _usage; exit 0 ;;
+            -c|--commit-only)   MODE="commit" ;;
+            -p|--push-only)     MODE="push" ;;
+            -u|--update-only)   MODE="update" ;;
+            -cp|--commit-push)  MODE="commit-push" ;;
+            -r|--remote)
+                (($# > 1)) || _die 2 "Error: '$1' requires a remote name (e.g. '$1 origin')."
+                SPECIFIED_REMOTE="$2"
+                shift ;;
+            -C|--create-remotes) CREATE_REMOTES=true ;;
+            -f|--force)         FORCE_PUSH=true ;;
+            --)
+                shift
+                while (($# > 0)); do
+                    _set_target "$1"
+                    shift
+                done
+                break ;;
+            -*) _die 2 "Unknown option: $1 (see '$PROG --help')." ;;
+            *)  _set_target "$1" ;;
         esac
+        shift
     done
 
-    # 2. Environment Checks
-    if [[ ! -d "$target_dir" ]]; then echo "Error: Directory '$target_dir' not found."; exit 1; fi
-    command -v git >/dev/null || { echo "Error: git missing."; exit 1; }
-    
-    # Check if CLI tools available, warn if neither CLI nor glab present
-    if ! command -v gh >/dev/null 2>&1 && ! command -v glab >/dev/null 2>&1; then
-        echo "Note: No CLI tools (gh, glab) detected. Make sure you have SSH keys configured."
+    # 2. Environment ------------------------------------------------------
+    command -v git >/dev/null 2>&1 || _die 2 "Error: git is not installed (not found in PATH)."
+    [[ -d "$TARGET_DIR" ]] || _die 2 "Error: directory '$TARGET_DIR' not found."
+
+    if [[ "$INTERACTIVE" != "true" ]]; then
+        # Never hang waiting for a password/passphrase nobody can type.
+        export GIT_TERMINAL_PROMPT=0
+        [[ -n "${GIT_SSH_COMMAND-}" ]] || export GIT_SSH_COMMAND="ssh -oBatchMode=yes"
     fi
 
-    # 3. Enter Directory & Find Root
-    cd "$target_dir" || exit 1
-    if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        cd "$(git rev-parse --show-toplevel)" || exit 1
+    cd "$TARGET_DIR" || _die 2 "Error: cannot enter '$TARGET_DIR'."
+
+    # 3. Locate (or create) the repository -------------------------------
+    if [[ -n "$(git rev-parse --git-dir 2>/dev/null)" ]]; then
+        if [[ "$(git rev-parse --is-bare-repository 2>/dev/null)" == "true" ]]; then
+            _die 2 "Error: '$(pwd)' is a bare repository — gsync needs a working tree."
+        fi
+        local root
+        root=$(git rev-parse --show-toplevel 2>/dev/null) \
+            || _die 2 "Error: cannot determine the repository root."
+        cd "$root" || _die 2 "Error: cannot enter repository root '$root'."
         IS_NEW_REPO=false
     else
         IS_NEW_REPO=true
+        _init_repo
     fi
 
-    # 4. Handle New Repo (not a git repo)
-    if [[ "$IS_NEW_REPO" == "true" ]]; then
-        git init -b main
-        git config core.quotePath false
-        git add .
-        git commit -m "Initial commit"
-        
-        # Ask to create remotes on first run
-        if [[ "$CREATE_REMOTES" != "true" ]]; then
-            if command -v gh >/dev/null 2>&1 || command -v glab >/dev/null 2>&1; then
-                echo "Would you like to create remote repositories? (use -C to skip this prompt)"
-                read -rp "Create remotes on GitHub/GitLab? [y/N]: " create_choice
-                if [[ "$create_choice" =~ ^[Yy]$ ]]; then
-                    CREATE_REMOTES=true
-                fi
+    # 4. Refuse to run on top of an unfinished operation ------------------
+    local op unmerged
+    op=$(git_unfinished_op)
+    if [[ -n "$op" ]]; then
+        _die 1 "❌ A '$op' is already in progress in this repository.
+   Finish it first (e.g. 'git $op --continue') or cancel it ('git $op --abort'),
+   then re-run $PROG."
+    fi
+    unmerged=$(git diff --name-only --diff-filter=U 2>/dev/null)
+    if [[ -n "$unmerged" ]]; then
+        _err "❌ Unresolved conflict markers are present in:"
+        printf '%s\n' "$unmerged" | sed 's/^/     /' >&2
+        _die 1 "   Resolve them ('git add <file>') before running $PROG again."
+    fi
+
+    # 5. Branch -----------------------------------------------------------
+    local branch
+    branch=$(current_branch)
+    [[ -n "$branch" ]] || _die 2 "Error: detached HEAD — check out a branch first (git switch <branch>)."
+
+    # 6. Optional remote creation ----------------------------------------
+    if [[ "$CREATE_REMOTES" == "true" ]]; then
+        _create_remotes
+    elif [[ "$IS_NEW_REPO" == "true" ]] \
+            && { command -v gh >/dev/null 2>&1 || command -v glab >/dev/null 2>&1; }; then
+        local answer=""
+        if ask answer "No remotes yet — create repositories on GitHub/GitLab? [y/N]: " "n"; then
+            if [[ "$answer" =~ ^[Yy]$ ]]; then
+                CREATE_REMOTES=true
+                _create_remotes
             fi
         fi
-        
-        if [[ "$CREATE_REMOTES" == "true" ]]; then
-            _create_remotes
-        fi
-        
-        # Check if we have remotes now
-        local has_remote=false
-        if git remote | grep -q .; then
-            has_remote=true
-        fi
-        
-        if [[ "$has_remote" == "false" ]]; then
-            DO_PULL=false
-            DO_PUSH=false
-        fi
     fi
 
-    # 5. Handle Existing Repo
-    local current_branch; current_branch=$(_get_current_branch)
-    if [[ -z "$current_branch" ]]; then echo "Error: Detached HEAD."; exit 1; fi
-
-    # Create remotes if -C flag used (for existing repos)
-    if [[ "$CREATE_REMOTES" == "true" && "$IS_NEW_REPO" != "true" ]]; then
-        _create_remotes
-    fi
-
-    # DETERMINE PRIMARY REMOTE (For Pulling)
-    local primary_remote=""
-    if [[ -n "$specified_remote" ]]; then
-        if git remote | grep -q "^${specified_remote}$"; then
-            primary_remote="$specified_remote"
-        else
-            echo "Error: Remote '$specified_remote' not found."
-            exit 1
-        fi
-    elif git remote | grep -q "^origin$"; then
-        primary_remote="origin"
+    # 7. Primary remote ---------------------------------------------------
+    local primary=""
+    if [[ -n "$SPECIFIED_REMOTE" ]]; then
+        remote_exists "$SPECIFIED_REMOTE" \
+            || _die 2 "Error: remote '$SPECIFIED_REMOTE' not found (available: $(list_remotes | tr '\n' ' '))."
+        primary="$SPECIFIED_REMOTE"
+    elif remote_exists origin; then
+        primary="origin"
     else
-        primary_remote=$(git remote | head -n 1)
+        primary=$(list_remotes | head -n 1)
     fi
 
-    # Auto-adjust mode if no remote exists
-    if [[ -z "$primary_remote" ]]; then
-        if [[ "$DO_PULL" == "true" || "$DO_PUSH" == "true" ]]; then
-            DO_PULL=false
-            DO_PUSH=false
+    # 8. Which steps are enabled? ----------------------------------------
+    local do_commit=false do_pull=false do_push=false
+    case "$MODE" in
+        sync)        do_commit=true; do_pull=true; do_push=true ;;
+        commit)      do_commit=true ;;
+        push)        do_push=true ;;
+        update)      do_pull=true ;;
+        commit-push) do_commit=true; do_push=true ;;
+    esac
+
+    if [[ -z "$primary" ]] && { [[ "$do_pull" == "true" ]] || [[ "$do_push" == "true" ]]; }; then
+        if [[ "$MODE" == "push" || "$MODE" == "update" ]]; then
+            _die 2 "Error: no git remotes are configured (add one: git remote add origin <url>)."
+        fi
+        # sync modes: commit first, then skip pull/push with a warning (step 9)
+    fi
+
+    # 9. Run the requested steps -----------------------------------------
+    local rc=0
+
+    if [[ "$do_commit" == "true" ]]; then
+        step_commit || {
+            _err "Aborting: commit failed, so pull/push are skipped."
+            exit 1
+        }
+    fi
+
+    if ! has_commits; then
+        _info "No commits yet — pull/push skipped."
+        do_pull=false
+        do_push=false
+    fi
+
+    if [[ -z "$primary" ]] && { [[ "$do_pull" == "true" ]] || [[ "$do_push" == "true" ]]; }; then
+        _warn "⚠️  No remotes configured — pull/push skipped."
+        do_pull=false
+        do_push=false
+    fi
+
+    if [[ "$do_pull" == "true" ]]; then
+        step_pull "$primary" "$branch" || rc=1
+    fi
+
+    if [[ "$do_push" == "true" ]]; then
+        if (( rc != 0 )); then
+            _err "Aborting: pull failed, so push is skipped (push on top of a failed pull is unsafe)."
+        else
+            step_push "$branch" || rc=1
         fi
     fi
 
-    # Execute Steps
-    if [[ "$DO_COMMIT" == "true" ]]; then step_commit; fi
-    if [[ "$DO_PULL" == "true" ]]; then step_pull "$primary_remote" "$current_branch"; fi
-    
-    # PUSH to ALL remotes
-    if [[ "$DO_PUSH" == "true" ]]; then step_push "$current_branch"; fi
+    # 10. Track the primary remote when nothing else does -----------------
+    if (( rc == 0 )) && [[ "$do_push" == "true" && -n "$primary" ]] \
+            && [[ -z "$(git config "branch.${branch}.remote" 2>/dev/null)" ]] \
+            && tracking_branch_exists "$primary" "$branch"; then
+        if git branch --set-upstream-to="$primary/$branch" "$branch" >/dev/null 2>&1; then
+            _info "🔗 Tracking '$primary/$branch' for branch '$branch'."
+        fi
+    fi
 
-    echo "✅ Done."
+    if (( rc == 0 )); then
+        _info "✅ Done."
+        exit 0
+    fi
+    _err "❌ Done with errors."
+    exit 1
 }
 
 main "$@"
