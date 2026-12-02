@@ -4,7 +4,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-GSYNC="$ROOT/gsync"
+GSYNC="${GSYNC_BIN:-$ROOT/gsync}"
 TMPBASE="${TMPDIR:-/tmp}/gsync-tests-$$"
 FAKE_HOME="$TMPBASE/home"
 
