@@ -23,6 +23,35 @@ The main reason for creating this was issues with the git plugin on Obsidian for
 - Non-interactive (`-y`), dry-run (`-n`), offline (`--offline`), verbose/quiet flags
 - First push to empty remote handled (pull skipped, push proceeds)
 
+## Go rewrite
+
+The tool is being ported to Go. The bash v2 implementation remains at `./gsync`
+(tagged `v2.0.0`) and the Go implementation builds to `bin/gsync`:
+
+```bash
+make build        # bin/gsync
+make test         # unit tests
+make check        # vet + staticcheck + golangci-lint + race tests + ownership
+make check-all    # plus the offline acceptance suite
+```
+
+The same acceptance suite runs against either binary:
+
+```bash
+./tests/run.sh                              # bash v2
+GSYNC_BIN=./bin/gsync ./tests/run.sh        # Go
+```
+
+The Go binary adds two commit-message options:
+
+```bash
+# Replace the generated subject; the file list is still appended
+./bin/gsync -m "Add meeting notes"
+
+# Prompt for the subject interactively (disabled by -y/-n/pipes)
+./bin/gsync --prompt-message
+```
+
 ## Commit Message Format
 
 When gsync commits changes, it uses this format:
@@ -36,6 +65,10 @@ Changes:
 ```
 
 This helps track when syncs happened and what files changed.
+
+The generated subject can be replaced with `-m "your subject"` or prompted with
+`--prompt-message`; the `Changes:` file list is always appended so a sync remains
+traceable.
 
 ## Usage
 
@@ -98,10 +131,16 @@ git remote add backup /mnt/usb/notes.git
 
 ## Requirements
 
-- `git` (>= 2.22 recommended) - required
+- `git` (>= 2.22 recommended) - required at runtime
 - SSH key configured for your git provider (GitHub, GitLab, etc.)
   - Test GitHub: `ssh -T git@github.com`
   - Test GitLab: `ssh -T git@gitlab.com`
+
+### Building the Go binary
+
+- Go 1.27 or newer - required only to build; the resulting binary has no Go
+  toolchain dependency.
+- `gum` is **not** required: prompts are built in with `huh`.
 
 ### Optional (for remote creation only)
 
@@ -116,12 +155,21 @@ If neither `gh` nor `glab` is available, add remotes manually (`git remote add .
 Offline-only suite, no internet needed (uses local bare repos + `file://`, TEST-NET IPs for negative cases):
 
 ```bash
-./tests/run.sh
+./tests/run.sh                              # bash v2
+GSYNC_BIN=./bin/gsync ./tests/run.sh        # Go binary
 ```
 
 Covers: help/version/usage errors, new-repo init (empty + with files), UTF-8 commit, subdir arg, full sync to local bare, multi-remote push, update-only pull, autostash pull, untracked collision (no data loss), diverged push + force-with-lease, unreachable/offline fast-skip, detached HEAD, dry-run, `-C` guards, non-main branch, file list in message, `--offline` local sync, `file://` sync, `-r` selection.
 
-Also gated on:
+Go gates (see `AGENTS.md`):
+
+```bash
+make test        # go test -race ./...
+make check       # vet + staticcheck + golangci-lint + race + ownership
+make check-all   # plus the acceptance suite
+```
+
+The bash implementation is also gated on:
 
 ```bash
 bash -n gsync && shellcheck -S warning gsync tests/run.sh
